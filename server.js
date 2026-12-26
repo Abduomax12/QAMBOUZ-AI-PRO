@@ -6,8 +6,7 @@ const http = require("http");
 const cors = require("cors");
 const WebSocket = require("ws");
 const crypto = require("crypto");
-const { Readable } = require("stream");
-const { pipeline } = require("stream/promises");
+const { encode, decode } = require("@msgpack/msgpack");
 
 const app = express();
 const server = http.createServer(app);
@@ -66,7 +65,7 @@ app.get("/", (req, res) => {
   res.json({
     name: "QAMBOUZ AI PRO",
     status: "running",
-    version: "2.3.0",
+    version: "2.4.0",
 
     ai: process.env.GEMINI_API_KEY
       ? "Gemini configured"
@@ -84,7 +83,7 @@ app.get("/", (req, res) => {
       "Fast Gemini Fallback",
       "Market Analysis",
       "Voice Assistant",
-      "Streaming TTS",
+      "Live WebSocket TTS",
       "Telegram Publishing"
     ]
   });
@@ -126,7 +125,6 @@ app.post("/chat", async (req, res) => {
 
         const response = await ai.models.generateContent({
           model: model,
-
           contents: message.trim(),
 
           config: {
@@ -197,7 +195,7 @@ app.post("/chat", async (req, res) => {
 });
 
 // ======================================
-// WebSocket
+// Existing general WebSocket (kept)
 // ======================================
 
 const wss = new WebSocket.Server({ server });
@@ -225,7 +223,6 @@ wss.on("connection", (socket) => {
 
 const ttsSessions = new Map();
 
-// إنشاء جلسة صوت
 app.post("/tts-session", (req, res) => {
   try {
     const apiKey = process.env.FISH_AUDIO_API_KEY;
@@ -239,11 +236,7 @@ app.post("/tts-session", (req, res) => {
       });
     }
 
-    if (
-      !text ||
-      typeof text !== "string" ||
-      !text.trim()
-    ) {
+    if (!text || typeof text !== "string" || !text.trim()) {
       return res.status(400).json({
         success: false,
         error: "Please send valid text"
@@ -254,7 +247,6 @@ app.post("/tts-session", (req, res) => {
 
     ttsSessions.set(sessionId, text.trim());
 
-    // حذف الجلسة بعد 3 دقائق
     setTimeout(() => {
       ttsSessions.delete(sessionId);
     }, 180000);
@@ -274,7 +266,63 @@ app.post("/tts-session", (req, res) => {
   }
 });
 
-// بث صوت سارة مباشرة
+// ======================================
+// Fish Audio Live WebSocket TTS
+// ======================================
+function splitTextForSpeech(input, maxChars = 220) {
+  const text = String(input || "").trim();
+  if (!text) return [];
+
+  const sentences =
+    text.match(/[^.!?؟؛。\n]+[.!?؟؛。\n]*/gu) || [text];
+
+  const chunks = [];
+  let current = "";
+
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+
+    if (sentence.length <= maxChars) {
+      const candidate = current
+        ? `${current} ${sentence}`
+        : sentence;
+
+      if (candidate.length <= maxChars) {
+        current = candidate;
+      } else {
+        if (current) chunks.push(current);
+        current = sentence;
+      }
+      continue;
+    }
+
+    if (current) {
+      chunks.push(current);
+      current = "";
+    }
+
+    const words = sentence.split(/\s+/u);
+    let part = "";
+
+    for (const word of words) {
+      const candidate = part ? `${part} ${word}` : word;
+
+      if (candidate.length <= maxChars) {
+        part = candidate;
+      } else {
+        if (part) chunks.push(part);
+        part = word;
+      }
+    }
+
+    if (part) current = part;
+  }
+
+  if (current) chunks.push(current);
+
+  return chunks;
+}
 app.get("/tts-stream/:id", async (req, res) => {
   const sessionId = req.params.id;
   const text = ttsSessions.get(sessionId);
@@ -286,69 +334,169 @@ app.get("/tts-stream/:id", async (req, res) => {
   // استخدام الجلسة مرة واحدة فقط
   ttsSessions.delete(sessionId);
 
-  try {
-    const apiKey = process.env.FISH_AUDIO_API_KEY;
-    const voiceId = process.env.FISH_AUDIO_VOICE_ID;
+  const apiKey = process.env.FISH_AUDIO_API_KEY;
+  const voiceId = process.env.FISH_AUDIO_VOICE_ID;
 
-    if (!apiKey || !voiceId) {
-      return res.status(500).send("Fish Audio settings are missing");
+  if (!apiKey || !voiceId) {
+    return res.status(500).send("Fish Audio settings are missing");
+  }
+
+  let fishSocket = null;
+  let finished = false;
+
+  const finishResponse = () => {
+    if (finished) return;
+    finished = true;
+
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
     }
 
-    console.log("Starting Sara voice stream");
+    if (fishSocket && fishSocket.readyState === WebSocket.OPEN) {
+      fishSocket.close();
+    }
+  };
 
-    const response = await fetch(
-      "https://api.fish.audio/v1/tts",
+  const failResponse = (error) => {
+    console.error("Fish live TTS error:", error.message || error);
+
+    if (finished) return;
+    finished = true;
+
+    if (!res.headersSent) {
+      res.status(502).send("Audio generation failed");
+    } else if (!res.destroyed) {
+      res.destroy(error);
+    }
+
+    if (fishSocket) {
+      fishSocket.terminate();
+    }
+  };
+
+  // إيقاف توليد الصوت إذا أغلق الهاتف الاتصال
+  res.on("close", () => {
+    if (!res.writableEnded && fishSocket) {
+      fishSocket.terminate();
+    }
+  });
+
+  try {
+    const chunks = splitTextForSpeech(text, 220);
+
+    if (!chunks.length) {
+      return res.status(400).send("Empty speech text");
+    }
+
+    console.log(
+      `Starting Fish Audio live stream: ${chunks.length} chunks`
+    );
+
+    fishSocket = new WebSocket(
+      "wss://api.fish.audio/v1/tts/live",
       {
-        method: "POST",
-
         headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          "model": "s3-pro-free"
-        },
-
-        body: JSON.stringify({
-          text: text,
-          reference_id: voiceId,
-          format: "mp3"
-        })
+          Authorization: `Bearer ${apiKey}`,
+          model: "s3-pro-free"
+        }
       }
     );
 
-    if (!response.ok || !response.body) {
-      const errorText = await response.text();
+    fishSocket.binaryType = "arraybuffer";
 
-      console.error("Fish Audio error:", errorText);
+    const timeout = setTimeout(() => {
+      failResponse(new Error("Fish Audio live timeout"));
+    }, 120000);
 
-      throw new Error(
-        `Fish Audio request failed: ${response.status}`
-      );
-    }
+    fishSocket.on("open", () => {
+      try {
+        // بدء جلسة الصوت
+        fishSocket.send(encode({
+          event: "start",
+          request: {
+            text: "",
+            reference_id: voiceId,
+            format: "mp3"
+          }
+        }));
 
-    res.set({
-      "Content-Type": "audio/mpeg",
-      "Cache-Control": "no-cache, no-transform",
-      "X-Accel-Buffering": "no"
+        // إرسال النص على مقاطع
+        for (const chunk of chunks) {
+          fishSocket.send(encode({
+            event: "text",
+            text: chunk
+          }));
+        }
+
+        // إنهاء إرسال النص
+        fishSocket.send(encode({
+          event: "stop"
+        }));
+
+        res.set({
+          "Content-Type": "audio/mpeg",
+          "Cache-Control": "no-cache, no-transform",
+          "X-Accel-Buffering": "no"
+        });
+
+        res.flushHeaders();
+
+      } catch (error) {
+        clearTimeout(timeout);
+        failResponse(error);
+      }
     });
 
-    res.flushHeaders();
+    fishSocket.on("message", (data) => {
+      try {
+        const event = decode(
+          Buffer.isBuffer(data)
+            ? data
+            : Buffer.from(data)
+        );
 
-    // تمرير الصوت مباشرة دون تخزين MP3 كاملاً
-    await pipeline(
-      Readable.fromWeb(response.body),
-      res
-    );
+        if (event.event === "audio" && event.audio) {
+          const audioBuffer = Buffer.from(event.audio);
 
-    console.log("Sara voice stream completed");
+          if (!finished && !res.destroyed) {
+            res.write(audioBuffer);
+          }
+        }
+
+        if (event.event === "finish") {
+          clearTimeout(timeout);
+          finishResponse();
+          console.log("Sara live voice completed");
+        }
+
+        if (event.event === "error") {
+          clearTimeout(timeout);
+          failResponse(
+            new Error(event.message || "Fish Audio returned an error")
+          );
+        }
+
+      } catch (error) {
+        clearTimeout(timeout);
+        failResponse(error);
+      }
+    });
+
+    fishSocket.on("error", (error) => {
+      clearTimeout(timeout);
+      failResponse(error);
+    });
+
+    fishSocket.on("close", () => {
+      clearTimeout(timeout);
+
+      if (!finished) {
+        finishResponse();
+      }
+    });
 
   } catch (error) {
-    console.error("Streaming error:", error.message);
-
-    if (!res.headersSent) {
-      res.status(500).send("Audio generation failed");
-    } else {
-      res.destroy(error);
-    }
+    failResponse(error);
   }
 });
 

@@ -10,20 +10,43 @@ const app = express();
 const server = http.createServer(app);
 
 const PORT = process.env.PORT || 3000;
-const MODEL = "gemini-3.8-flash";
+
+// ترتيب نماذج Gemini
+const MODELS = [
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite"
+];
 
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
+
+// تأخير بسيط بين المحاولات
+const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// تحديد الأخطاء المؤقتة
+function isTemporaryError(error) {
+  const message = String(error.message || "");
+
+  const status = Number(error.status || error.code);
+
+  return (
+    [408, 429, 500, 502, 503, 504].includes(status) ||
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded/i.test(message)
+  );
+}
 
 // فحص حالة الخادم
 app.get("/", (req, res) => {
   res.json({
     name: "QAMBOUZ AI PRO",
     status: "running",
-    version: "2.0.0",
-    ai: process.env.GEMINI_API_KEY ? "Gemini configured" : "Missing API key",
+    version: "2.1.0",
+    ai: process.env.GEMINI_API_KEY
+      ? "Gemini configured"
+      : "Missing API key",
     features: [
       "AI Conversation",
+      "Automatic Gemini Fallback",
       "Market Analysis",
       "Voice Assistant",
       "Telegram Publishing"
@@ -31,7 +54,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// محادثة سارة باستخدام Gemini
+// محادثة سارة مع الانتقال التلقائي بين النماذج
 app.post("/chat", async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
@@ -56,29 +79,80 @@ app.post("/chat", async (req, res) => {
       apiKey: process.env.GEMINI_API_KEY
     });
 
-    const response = await ai.models.generateContent({
-      model: MODEL,
-      contents: message,
-      config: {
-        systemInstruction:
-          "أنت سارة، المساعدة الذكية في تطبيق QAMBOUZ AI PRO. " +
-          "تحدثي بأسلوب طبيعي وودود وواضح. " +
-          "أجيبي بلغة المستخدم. ساعديه في الأسئلة العامة والتقنية " +
-          "وتحليل الأسواق. لا تختلقي أسعاراً أو بيانات سوق غير متوفرة."
-      }
-    });
+    let lastError = null;
 
-    res.json({
-      success: true,
-      reply: response.text
+    for (const model of MODELS) {
+
+      // محاولتان لكل نموذج عند حدوث خطأ مؤقت
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          console.log(
+            `Trying Gemini model: ${model}, attempt: ${attempt}`
+          );
+
+          const response = await ai.models.generateContent({
+            model: model,
+            contents: message,
+            config: {
+              systemInstruction:
+                "أنت سارة، المساعدة الذكية في تطبيق QAMBOUZ AI PRO. " +
+                "تحدثي بأسلوب طبيعي وودود وواضح. " +
+                "أجيبي بلغة المستخدم. ساعديه في الأسئلة العامة والتقنية " +
+                "وتحليل الأسواق. لا تختلقي أسعاراً أو بيانات سوق غير متوفرة."
+            }
+          });
+
+          if (!response.text) {
+            throw new Error("Gemini returned an empty response");
+          }
+
+          console.log(`Gemini success using: ${model}`);
+
+          return res.json({
+            success: true,
+            reply: response.text,
+            model: model
+          });
+
+        } catch (error) {
+          lastError = error;
+
+          console.error(
+            `Gemini error with ${model}:`,
+            error.message
+          );
+
+          // لا ننتقل إلى نموذج آخر إذا كان الخطأ غير مؤقت
+          if (!isTemporaryError(error)) {
+            break;
+          }
+
+          if (attempt < 2) {
+            await wait(1200);
+          }
+        }
+      }
+
+      console.log(`Moving to next Gemini model after: ${model}`);
+    }
+
+    console.error("All Gemini models failed:", lastError?.message);
+
+    const temporary = lastError && isTemporaryError(lastError);
+
+    return res.status(temporary ? 503 : 500).json({
+      success: false,
+      error: temporary
+        ? "خدمات Gemini مشغولة حالياً، يرجى المحاولة لاحقاً"
+        : "تعذر الحصول على رد من Gemini"
     });
 
   } catch (error) {
-    console.error("Gemini error:", error.message);
+    console.error("Chat server error:", error.message);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
-      error: "تعذر الحصول على رد من Gemini"
+      error: "حدث خطأ في الخادم"
     });
   }
 });
@@ -98,6 +172,7 @@ wss.on("connection", (socket) => {
     console.log("Received:", message.toString());
   });
 });
+
 // تحويل رد سارة إلى صوت باستخدام Fish Audio
 app.post("/tts", async (req, res) => {
   try {
@@ -157,6 +232,7 @@ app.post("/tts", async (req, res) => {
     });
   }
 });
+
 // تشغيل الخادم
 server.listen(PORT, () => {
   console.log(`QAMBOUZ AI PRO running on port ${PORT}`);

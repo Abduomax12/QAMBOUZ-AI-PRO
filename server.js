@@ -11,7 +11,7 @@ const server = http.createServer(app);
 
 const PORT = process.env.PORT || 3000;
 
-// ترتيب نماذج Gemini
+// نماذج Gemini بالترتيب
 const MODELS = [
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite"
@@ -20,13 +20,24 @@ const MODELS = [
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
-// تأخير بسيط بين المحاولات
-const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+// الاحتفاظ باتصال Gemini لإعادة استخدامه
+let aiClientPromise = null;
+
+async function getAI() {
+  if (!aiClientPromise) {
+    aiClientPromise = import("@google/genai").then(({ GoogleGenAI }) => {
+      return new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY
+      });
+    });
+  }
+
+  return aiClientPromise;
+}
 
 // تحديد الأخطاء المؤقتة
 function isTemporaryError(error) {
   const message = String(error.message || "");
-
   const status = Number(error.status || error.code);
 
   return (
@@ -35,18 +46,18 @@ function isTemporaryError(error) {
   );
 }
 
-// فحص حالة الخادم
+// فحص الخادم
 app.get("/", (req, res) => {
   res.json({
     name: "QAMBOUZ AI PRO",
     status: "running",
-    version: "2.1.0",
+    version: "2.2.0",
     ai: process.env.GEMINI_API_KEY
       ? "Gemini configured"
       : "Missing API key",
     features: [
       "AI Conversation",
-      "Automatic Gemini Fallback",
+      "Fast Gemini Fallback",
       "Market Analysis",
       "Voice Assistant",
       "Telegram Publishing"
@@ -54,7 +65,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// محادثة سارة مع الانتقال التلقائي بين النماذج
+// محادثة سارة
 app.post("/chat", async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
@@ -66,77 +77,72 @@ app.post("/chat", async (req, res) => {
 
     const message = req.body.message;
 
-    if (!message || typeof message !== "string") {
+    if (!message || typeof message !== "string" || !message.trim()) {
       return res.status(400).json({
         success: false,
         error: "Please send a valid message"
       });
     }
 
-    const { GoogleGenAI } = await import("@google/genai");
-
-    const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY
-    });
+    const ai = await getAI();
 
     let lastError = null;
 
+    // تجربة النموذج الأول ثم الانتقال مباشرة للثاني عند الفشل
     for (const model of MODELS) {
+      try {
+        console.log(`Trying Gemini model: ${model}`);
 
-      // محاولتان لكل نموذج عند حدوث خطأ مؤقت
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          console.log(
-            `Trying Gemini model: ${model}, attempt: ${attempt}`
-          );
-
-          const response = await ai.models.generateContent({
-            model: model,
-            contents: message,
-            config: {
-              systemInstruction:
-                "أنت سارة، المساعدة الذكية في تطبيق QAMBOUZ AI PRO. " +
-                "تحدثي بأسلوب طبيعي وودود وواضح. " +
-                "أجيبي بلغة المستخدم. ساعديه في الأسئلة العامة والتقنية " +
-                "وتحليل الأسواق. لا تختلقي أسعاراً أو بيانات سوق غير متوفرة."
-            }
-          });
-
-          if (!response.text) {
-            throw new Error("Gemini returned an empty response");
+        const response = await ai.models.generateContent({
+          model: model,
+          contents: message.trim(),
+          config: {
+            systemInstruction:
+              "أنت سارة، المساعدة الذكية في تطبيق QAMBOUZ AI PRO. " +
+              "تحدثي بأسلوب طبيعي وودود وواضح. " +
+              "أجيبي بلغة المستخدم. ساعديه في الأسئلة العامة والتقنية " +
+              "وتحليل الأسواق. لا تختلقي أسعاراً أو بيانات سوق غير متوفرة."
           }
+        });
 
-          console.log(`Gemini success using: ${model}`);
+        const reply = response.text;
 
-          return res.json({
-            success: true,
-            reply: response.text,
-            model: model
-          });
-
-        } catch (error) {
-          lastError = error;
-
-          console.error(
-            `Gemini error with ${model}:`,
-            error.message
-          );
-
-          // لا ننتقل إلى نموذج آخر إذا كان الخطأ غير مؤقت
-          if (!isTemporaryError(error)) {
-            break;
-          }
-
-          if (attempt < 2) {
-            await wait(1200);
-          }
+        if (!reply || !reply.trim()) {
+          throw new Error("Gemini returned an empty response");
         }
-      }
 
-      console.log(`Moving to next Gemini model after: ${model}`);
+        console.log(`Gemini success using: ${model}`);
+
+        return res.json({
+          success: true,
+          reply: reply,
+          model: model
+        });
+
+      } catch (error) {
+        lastError = error;
+
+        console.error(
+          `Gemini error with ${model}:`,
+          error.message
+        );
+
+        // أخطاء المصادقة لا تستفيد من تجربة نموذج آخر
+        const status = Number(error.status || error.code);
+
+        if ([400, 401, 403].includes(status)) {
+          break;
+        }
+
+        // لا يوجد انتظار إضافي؛ ننتقل مباشرة للنموذج التالي
+        console.log(`Trying next model after: ${model}`);
+      }
     }
 
-    console.error("All Gemini models failed:", lastError?.message);
+    console.error(
+      "All Gemini models failed:",
+      lastError?.message
+    );
 
     const temporary = lastError && isTemporaryError(lastError);
 
